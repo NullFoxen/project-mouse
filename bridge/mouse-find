@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""mouse-find — Mouse searches the area for named objects without driving off a table edge.
+
+Phase 1 (look-around): 4 pivots in place, checking each view for the targets.
+Phase 2 (explore): fast vision model (qwen3-vl:4b-instruct) reports targets + suggests a direction;
+claimed targets are double-checked with a yes/no question; before any forward hop the SURFACE check
+must pass (is the tabletop/floor visible along the bottom edge of the frame?). If not -> pivot right
+(always the same way, so he sweeps instead of wiggling). Announces each find; stops when all are
+found or the step/time limit is reached.
+
+Edge cue (measured 2026-11-20): on the table, a band of tabletop shows along the bottom of the frame;
+in the last frame before driving off, that band was gone. The camera can't judge edge distance, so
+the thinking model said EDGE for every frame and was dropped.
+
+Usage: mouse-find [--steps N] [--minutes M] [--quiet] "lighthouse" "vaseline container" "calculator"
+"""
+import argparse, base64, json, signal, sys, time, urllib.request
+from importlib.machinery import SourceFileLoader
+
+ml = SourceFileLoader("mouselook", "/home/YOUR_USER/mouse-bridge/mouse-look").load_module()
+mx = SourceFileLoader("mouseexplore", "/home/YOUR_USER/mouse-bridge/mouse-explore").load_module()
+
+HOP = {"ly": -100, "hold": 0.8}                  # ~5-6 in forward (robot ramps up slowly)
+PIVOT = mx.PIVOT
+BLOCKED_MAX = mx.BLOCKED_MAX
+
+
+def grab():
+    """Frame grab that rides out brief camera/Wi-Fi stalls (the bridge restarts its encoder)."""
+    for _ in range(8):
+        try:
+            return ml.grab()
+        except Exception:
+            time.sleep(2)
+    raise RuntimeError("no camera frame for ~16 s")
+
+
+def vision(prompt, jpeg, fmt=None, timeout=120):
+    body = {"model": ml.VISION, "stream": False, "think": False, "keep_alive": "10m",
+            "messages": [{"role": "user", "content": prompt,
+                          "images": [base64.b64encode(jpeg).decode()]}]}
+    if fmt:
+        body["format"] = fmt
+    req = urllib.request.Request(ml.OLLAMA, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=timeout))["message"]["content"]
+
+
+def scan(jpeg, targets):
+    keys = ", ".join('"%s": true/false' % t for t in targets)
+    p = ("You are the eyes of a small wheeled robot about 10 cm tall. Reply with JSON only: {%s, "
+         '"suggestion": "forward" | "left" | "right"}. Mark an object true only if it is clearly '
+         "visible in this image. For suggestion, pick the direction most likely to reveal the objects "
+         "not yet seen." % keys)
+    try:
+        d = json.loads(vision(p, jpeg, fmt="json"))
+    except ValueError:
+        d = {}
+    sug = str(d.get("suggestion", "right")).lower()
+    return [t for t in targets if d.get(t) is True], (sug if sug in ("forward", "left", "right") else "right")
+
+
+CAREFUL = "qwen3-vl:4b"   # thinking variant: slow (~10-20 s) but more discerning; used only for finds
+
+
+def confirm(jpeg, target, all_targets):
+    """Second opinion from the careful model, asked as a multiple choice including 'none' so it has
+    to tell look-alikes apart (the fast model's yes/no confirmed a lighthouse as a calculator)."""
+    options = ", ".join(all_targets)
+    body = {"model": CAREFUL, "stream": False, "think": False, "keep_alive": "10m",
+            "messages": [{"role": "user", "images": [base64.b64encode(jpeg).decode()], "content":
+                "Look carefully at this image from a small robot's camera. Which of these objects are "
+                "clearly visible in it: %s? Objects that merely look similar do not count. Reply with "
+                "the matching names from that list separated by commas, or the single word none."
+                % options}]}
+    req = urllib.request.Request(ml.OLLAMA, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    ans = json.load(urllib.request.urlopen(req, timeout=240))["message"]["content"].strip().lower()
+    return target.lower() in ans, ans
+
+
+def surface_ahead(jpeg):
+    a = vision("This image is from a small robot's camera, sitting very low on the surface it drives on. "
+               "Look only at the bottom edge of the image. Is the flat surface the robot is on (a tabletop "
+               "or floor, seen very close up) visible along the bottom edge of the image? If the bottom "
+               "edge shows furniture, a wall, or a room further away instead, answer no. "
+               "Answer with one word: yes or no.", jpeg)
+    return a.strip().lower().startswith("yes")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Mouse searches for objects without driving off the edge.")
+    ap.add_argument("targets", nargs="+")
+    ap.add_argument("--steps", type=int, default=30)
+    ap.add_argument("--minutes", type=float, default=6.0)
+    ap.add_argument("--quiet", action="store_true")
+    a = ap.parse_args()
+    signal.signal(signal.SIGINT, mx.stop_now)
+
+    w = ml.sh(["/home/YOUR_USER/mouse-bridge/mouse-wake"], timeout=200)
+    if w.returncode != 0:
+        ml.say("mouse-wake failed (exit %d) — not moving." % w.returncode)
+        return 1
+
+    def voice(line):
+        ml.say("Mouse: " + line)
+        if not a.quiet:
+            ml.speak(line)
+
+    t0, found, moves, edges = time.time(), [], [], 0
+
+    def check(frame):
+        todo = [t for t in a.targets if t not in found]
+        seen, sug = scan(frame, todo)
+        for t in seen:
+            ts = time.time()
+            ok, ans = confirm(frame, t, a.targets)
+            ml.say("  careful check for %s (%.0fs): %r -> %s" % (t, time.time() - ts, ans,
+                                                                 "CONFIRMED" if ok else "rejected"))
+            if ok:
+                found.append(t)
+                voice("Found the %s!" % t)
+        return sug
+
+    frame = grab()
+    blocked = False
+    for step in range(1, a.steps + 1):
+        if time.time() - t0 > a.minutes * 60:
+            ml.say("time limit reached")
+            break
+        sug = check(frame)
+        ml.say("step %d: found %d/%d, suggest=%s" % (step, len(found), len(a.targets), sug))
+        if len(found) == len(a.targets):
+            break
+
+        if step <= 4:
+            action = "right"                     # phase 1: look around in place first
+        elif sug == "forward" and not blocked:
+            ok = surface_ahead(frame)
+            ml.say("  surface ahead: %s" % ("yes" if ok else "NO - edge, turning"))
+            if ok:
+                action = "forward"
+            else:
+                edges += 1
+                action = "right"
+        else:
+            action = "right" if blocked else sug
+        mx.move(HOP if action == "forward" else PIVOT[action])
+        new = grab()
+        diff = ml.changed(frame, new)
+        blocked = action == "forward" and diff is not None and diff < BLOCKED_MAX
+        moves.append(action + (" (blocked)" if blocked else ""))
+        ml.say("  -> %s (Δ=%s)" % (action, "?" if diff is None else "%.1f" % diff))
+        frame = new
+
+    missing = [t for t in a.targets if t not in found]
+    summary = ml.chat(ml.PERSONA, "You just searched the table for some things. You found: %s. %s "
+                      "In one or two short sentences, tell everyone how your search went. Only mention "
+                      "things listed here. Plain spoken words only, no emoji or symbols."
+                      % (", ".join(found) or "nothing",
+                         ("You did not find: %s." % ", ".join(missing)) if missing else "You found them all."))
+    voice(summary)
+    ml.say("done in %.0fs, %d moves (%d edge stops): %s"
+           % (time.time() - t0, len(moves), edges, ", ".join(moves)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:
+        ml.say("error: %s — sending stop" % e)
+        try:
+            mx.stop_now()
+        except SystemExit:
+            pass
+        sys.exit(1)

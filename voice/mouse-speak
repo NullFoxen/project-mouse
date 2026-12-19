@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+
+# Generate Mouse's response and voice
+"$HOME/mouse-voice/mouse-talk" "$@"
+
+# Copy the recording into the robot bridge
+cp "$HOME/mouse-voice/mouse_reply.wav" \
+   "$HOME/mouse-bridge/data/mouse_live.wav"
+
+# Play it through Mouse's physical speaker
+cd "$HOME/mouse-bridge"
+
+docker compose exec -T ebo-engine python - <<'PYTHON'
+import paho.mqtt.publish as mqtt
+
+mqtt.single(
+    "ebo/talk",
+    payload="/data/mouse_live.wav",
+    hostname="127.0.0.1",
+    port=1883,
+    qos=1
+)
+print("Speech sent to Mouse!")
+PYTHON

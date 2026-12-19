@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""mouse-roam — smooth, continuous wandering with edge/obstacle avoidance and occasional comments.
+
+Instead of hop-stop-look, Mouse rolls continuously while a ~1 Hz decision loop steers him:
+  * a persistent RTSP reader keeps only the latest frame (in memory, never written to disk);
+  * a persistent MQTT publisher (one docker exec) sends commands with no per-command setup;
+  * each cycle runs two vision questions in parallel on qwen3-vl:4b-instruct:
+      - the proven SURFACE check (is the tabletop/floor visible along the bottom edge?),
+      - steering + obstacle + "anything interesting?";
+  * drive commands are short leases (hold 1.5 s) renewed every cycle, so if anything stalls the
+    bridge's own dead-man stops him; edge/obstacle -> stop, pivot right, continue;
+  * comments are spoken in a background thread so he keeps moving.
+Cruise mode (2026-11-25): the vision model also rates the path ahead open / short / blocked.
+Open -> drive dead straight (no steering, no wander curves) so he crosses rooms instead of circling
+in one spot; short -> gentle steer toward the open side; blocked -> stop + pivot (as obstacle).
+Steering in heading mode adds up turn after turn, so it is only applied when the path is not open.
+Usage: mouse-roam [--seconds 60] [--speed 80] [--quiet] [--table]
+Floor is the default (no edge check). --table adds the surface check, but at continuous speed it
+did NOT stop him in time (drove off the coffee table 2026-11-20) - use mouse-find hops on tables.
+"""
+import argparse, base64, json, queue, random, signal, subprocess, sys, threading, time, urllib.request
+from importlib.machinery import SourceFileLoader
+
+ml = SourceFileLoader("mouselook", "/home/YOUR_USER/mouse-bridge/mouse-look").load_module()
+mf = SourceFileLoader("mousefind", "/home/YOUR_USER/mouse-bridge/mouse-find").load_module()
+
+C = ml.C
+
+# --- live debug feed for the mouse-debug web page (2026-12-14) -------------------------------
+# One JSON line per event (log line, raw vision reply, MQTT command) + the latest decision frame.
+# Kept OUTSIDE data/ (not mounted into the container); events file is reset each run, frame overwritten.
+DBG_DIR = "/home/YOUR_USER/mouse-bridge/debug-live"
+_dbg_lock = threading.Lock()
+
+
+def dbg_event(kind, text):
+    try:
+        with _dbg_lock, open(DBG_DIR + "/events.jsonl", "a") as fh:
+            fh.write(json.dumps({"t": time.time(), "kind": kind, "text": text}) + "\n")
+    except Exception:
+        pass
+
+
+def dbg_frame(jpeg):
+    try:
+        tmp = DBG_DIR + "/latest.jpg.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(jpeg)
+        import os; os.replace(tmp, DBG_DIR + "/latest.jpg")
+    except Exception:
+        pass
+
+
+_orig_say = ml.say
+def _say(msg):
+    _orig_say(msg)
+    dbg_event("log", msg)
+ml.say = _say
+LEASE = 1.5            # seconds each drive command lasts unless renewed
+STEER = {"left": -18, "straight": 0, "right": 18}   # heading offset (rx) blended with forward ly
+PIVOT = {"rx": 50, "hold": 0.6}                      # ~90° right (heading-mode pivot)
+BACKUP = {"ly": 70, "hold": 0.8}                     # reverse ~6 in to get unstuck
+BACKOUT = {"ly": 80, "hold": 1.5}                    # reverse ~1 ft out of a corner before the 180
+STUCK_WINDOW, STUCK_DIFF = 4.0, 1.5                  # EDGE-map change < 1.5 over 4 s while driving = stuck
+                                                     # 2026-12-14 calibration (edges): still 0.67, 1.5 s drive 10.3.
+                                                     # Brightness thumbs failed: RGB-lit PC kept "changing", and at
+                                                     # native res a still camera already read 1.6.
+                                                     # 2026-12-14: Δ 1.0-3.0 was just slow driving across open
+                                                     # floor (false alarms every ~15 s); truly wedged read 0.3-0.9
+BLOCKED_STREAK = 3                                   # path "blocked" this many cycles in a row = obstacle
+OPEN_MOVE_MIN = 3.0                                  # find-open: edge change needed while seeing "open"
+EDGE_VF = "scale=320:-2,format=gray,edgedetect=low=0.08:high=0.2,scale=32:18:flags=area,format=gray"
+
+
+def ethumb(jpeg):
+    """32x18 map of EDGE density (shapes, not brightness) - immune to flashing RGB / TV light."""
+    try:
+        return subprocess.run(["docker", "exec", "-i", C, "ffmpeg", "-hide_banner", "-loglevel", "fatal",
+                               "-i", "pipe:0", "-vf", EDGE_VF, "-f", "rawvideo", "pipe:1"],
+                              input=jpeg, capture_output=True, timeout=10).stdout
+    except Exception:
+        return b""
+
+
+def ediff(a, b):
+    return sum(abs(x - y) for x, y in zip(a, b)) / len(a) if a and b and len(a) == len(b) else None
+
+
+ESCAPE_WINDOW = 12                                   # blocks closer together than this = one escape
+BOXED_AFTER = 4                                      # 4th block in a row -> reverse out + 180
+WANDER = (12, 20)                                    # seconds between random curves (only when not cruising)
+WANDER_RX = 45
+NARRATE = object()                                   # talker-queue marker: describe the view ahead
+DECIDE_TIMEOUT = 5                                   # vision slower than this -> stop and wait (never drive blind)
+
+
+def kill_reader():
+    subprocess.run(["docker", "exec", C, "pkill", "-f", "ffmpeg.*image2pipe"], capture_output=True)
+
+
+class Frames(threading.Thread):
+    """Keeps one ffmpeg reading the RTSP stream; holds the latest JPEG and when it arrived."""
+    def __init__(self, width=1280):
+        super().__init__(daemon=True)
+        self.latest, self.t, self.run_ok = None, 0.0, True
+        # full=True keeps the camera's 2304x1296: at ~15 ft the 640 px frame hid a bookcase that
+        # the full-res frame showed (2026-12-14), and reading text will need it too.
+        # 2026-12-14: stream is native 2304x1296, but deciding on it took ~2.2 s/cycle (vs ~1.0 s at
+        # 1280) and made him stop-start (1.5 s leases). Drive on a 1280 copy; width=0 keeps native.
+        self.vf = "fps=4" if not width else "fps=4,scale=%d:-2" % width
+
+    def run(self):
+        while self.run_ok:
+            p = subprocess.Popen(["docker", "exec", C, "ffmpeg", "-hide_banner", "-loglevel", "fatal",
+                                  "-rtsp_transport", "tcp", "-i", ml.RTSP, "-an", "-vf",
+                                  self.vf, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5",
+                                  "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            buf = b""
+            while self.run_ok:
+                chunk = p.stdout.read1(65536)   # return what's there now (read() waits for 64 KB)
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    s = buf.find(b"\xff\xd8")
+                    e = buf.find(b"\xff\xd9", s + 2)
+                    if s < 0 or e < 0:
+                        break
+                    self.latest, self.t = buf[s:e + 2], time.time()
+                    buf = buf[e + 2:]
+            p.kill(); kill_reader()   # docker exec doesn't forward signals: stop ffmpeg in-container too
+            time.sleep(1)       # stream dropped (e.g. Wi-Fi hiccup) -> reconnect
+
+    def fresh(self, after=0.0, max_age=1.5):
+        return self.latest if self.latest and self.t > after and time.time() - self.t < max_age else None
+
+
+class Pub:
+    """One long-lived MQTT publisher inside the container, fed lines 'topic<TAB>payload'."""
+    CODE = ("import sys, paho.mqtt.client as m, warnings; warnings.filterwarnings('ignore')\n"
+            "c = m.Client(); c.connect('127.0.0.1', 1883); c.loop_start()\n"
+            "for line in sys.stdin:\n"
+            "    t, _, p = line.rstrip('\\n').partition('\\t')\n"
+            "    c.publish(t, p, qos=1)\n")
+
+    def __init__(self):
+        self.p = subprocess.Popen(["docker", "exec", "-i", C, "python", "-u", "-c", self.CODE],
+                                  stdin=subprocess.PIPE, text=True)
+        self.lock = threading.Lock()
+
+    def send(self, topic, payload):
+        dbg_event("cmd", "%s %s" % (topic, payload))
+        with self.lock:
+            self.p.stdin.write("%s\t%s\n" % (topic, payload))
+            self.p.stdin.flush()
+
+    def drive(self, ly, rx):
+        self.send("ebo/move/vector", json.dumps({"ly": ly, "rx": rx, "hold": LEASE}))
+
+    def stop(self):
+        for _ in range(3):
+            self.send("ebo/move/stop", "1")
+            time.sleep(0.1)
+
+    def close(self):
+        try:
+            self.p.stdin.close(); self.p.wait(timeout=5)
+        except Exception:
+            self.p.kill()
+
+
+def quick_yes(jpeg, thing):
+    """Fast-model yes/no on a newer frame (the careful model is NOT used here: a third model on the
+    shared 12 GB GPU stalled everything on 2026-11-20)."""
+    try:
+        a = mf.vision("Is there clearly a %s in this image? Things that only look a bit similar do not "
+                      "count. Answer with one word: yes or no." % thing, jpeg, timeout=10)
+        return a.strip().lower().startswith("yes")
+    except Exception:
+        return False
+
+
+DOCK_Q = ('"dock": true only if the robot\'s charging dock is clearly visible - a small, low '
+          'charging base or stand on the floor, usually against a wall or furniture, often with a cable', )
+
+
+def look(jpeg, want_dock=False, goal=None):
+    prompt = ("You are the eyes of a small wheeled robot about 10 cm tall, driving forward on the floor. "
+              'Reply with JSON only: {"obstacle_ahead": true only if something is ON THE FLOOR directly '
+              'in front of the robot and almost touching it - within about one foot, filling the bottom '
+              'middle of the image (a wall, furniture base, box or object about to be bumped); anything '
+              'that still has visible floor in front of it does NOT count, and people or furniture '
+              'farther away do NOT count, "steer": "left" | "straight" | "right" (the more open way to keep '
+              'exploring), "path": "open" if clear floor stretches straight ahead for several feet, '
+              '"short" if something is a few feet ahead, "blocked" if the way straight ahead is shut, '
+              '"interesting": a short phrase naming a pet or a notable object clearly '
+              'visible, or ""%s%s}. Do not guess.' % ((", " + DOCK_Q[0]) if want_dock else "",
+              (', "goal": where a %s is in the image: "left" | "center" | "right", or "none" unless one '
+               'is clearly visible, "goal_close": true only if that %s is right in front of the robot and '
+               'very close (it fills much of the image)' % (goal, goal)) if goal else ""))
+    try:
+        raw = mf.vision(prompt, jpeg, fmt="json", timeout=DECIDE_TIMEOUT)
+        dbg_event("vision", raw.strip())
+        d = json.loads(raw)
+    except Exception:
+        return None          # timeout/error: caller must STOP, never treat as "clear"
+    steer = str(d.get("steer", "straight")).lower()
+    path = str(d.get("path", "short")).lower()
+    if path not in ("open", "short", "blocked"):
+        path = "short"       # unknown -> careful (steer, no cruise)
+    # 2026-12-14: "blocked" alone no longer stops him (it fired feet early); only obstacle_ahead does
+    out = (bool(d.get("obstacle_ahead", False)),
+           steer if steer in STEER else "straight", str(d.get("interesting") or "").strip(), path)
+    if goal:
+        g = str(d.get("goal", "none")).lower()
+        g = g if g in ("left", "center", "right") else "none"
+        return out + (g, d.get("goal_close") is True and g != "none")
+    return out + ((d.get("dock") is True),) if want_dock else out
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Mouse roams smoothly, avoiding edges and obstacles.")
+    ap.add_argument("--seconds", type=float, default=60)
+    ap.add_argument("--speed", type=int, default=80, help="forward stick 20-100 (default 80)")
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--narrate", type=float, default=25,
+                    help="every N seconds, say what's in front of him (0 = off; default 25)")
+    ap.add_argument("--table", action="store_true",
+                    help="enable the tabletop SURFACE (edge) check; NOTE: not edge-safe at continuous speed")
+    ap.add_argument("--find-dock", action="store_true",
+                    help="roam quietly until the charging dock is seen, then send ebo/dock (return to base)")
+    ap.add_argument("--dock-at-end", action="store_true",
+                    help="when time is up, keep driving until in open floor, then built-in return-to-dock")
+    ap.add_argument("--start", choices=("forward", "back", "none"), default="forward",
+                    help="goal mode: first move off the dock (forward) or away from what he faces (back)")
+    ap.add_argument("--find-open", action="store_true",
+                    help="drive until in open floor (2 'open' views in a row), then stop there")
+    ap.add_argument("--low-res", action="store_true", help="decide on 640 px frames")
+    ap.add_argument("--full-res", action="store_true",
+                    help="decide on native 2304x1296 frames (~2.2 s/decision); default is a 1280 copy (~1 s)")
+    ap.add_argument("--goal", default="",
+                    help='drive off, look around, and go to this object, e.g. --goal "bookcase"')
+    a = ap.parse_args()
+    import os
+    os.makedirs(DBG_DIR, exist_ok=True)
+    open(DBG_DIR + "/events.jsonl", "w").close()       # fresh log per run
+    dbg_event("log", "RUN START: mouse-roam " + " ".join(sys.argv[1:]))
+    if a.goal or a.find_open:
+        a.narrate = 0
+    if a.find_dock:
+        a.narrate, a.quiet = 0, True
+    speed = max(20, min(100, a.speed))
+
+    w = ml.sh(["/home/YOUR_USER/mouse-bridge/mouse-wake"], timeout=200)
+    if w.returncode != 0:
+        ml.say("mouse-wake failed (exit %d) — not moving." % w.returncode)
+        return 1
+
+    frames, pub = Frames(width=640 if a.low_res else (0 if a.full_res else 1280)), Pub()
+    frames.start()
+
+    def shutdown(*_):
+        pub.stop(); frames.run_ok = False; kill_reader(); pub.close()
+        ml.say("stopped")
+        sys.exit(130)
+    signal.signal(signal.SIGINT, shutdown)
+
+    talk = queue.Queue()
+    def talker():
+        while True:
+            item = talk.get()
+            if item is None:
+                return
+            thing, frame = item
+            if thing is NARRATE:
+                try:
+                    tc = time.time()
+                    desc = ml.describe(frame)
+                    line = ml.chat(ml.PERSONA, "You are rolling around the room exploring. Right in front of "
+                                   "you, your camera shows: %s In one short, friendly sentence, say what is in "
+                                   "front of you, in character. Only mention things named here; no guesses "
+                                   "about people. Plain spoken words only, no emoji." % desc)
+                    ml.say("  (narration: %s | %.0fs)" % (desc, time.time() - tc))
+                except Exception as e:
+                    ml.say("  (narration failed: %s)" % e); continue
+                ml.say("Mouse: " + line)
+                if not a.quiet:
+                    try:
+                        ml.speak(line)
+                    except Exception as e:
+                        ml.say("  (speech failed: %s)" % e)
+                continue
+            try:
+                tc = time.time()
+                if not quick_yes(frame, thing):
+                    ml.say("  (double-check: no %s - not commenting, %.0fs)" % (thing, time.time() - tc)); continue
+                ml.say("  (double-check: %s confirmed, %.0fs)" % (thing, time.time() - tc))
+                line = ml.chat(ml.PERSONA, "You are rolling around exploring. You just spotted: %s. Say "
+                               "one short, friendly sentence about this exact thing, in character. Do not invent any "
+                               "places, actions, or details that are not named here, and no guesses about "
+                               "people. Plain spoken words only, no emoji." % thing)
+            except Exception as e:
+                ml.say("  (comment failed: %s)" % e); continue
+            ml.say("Mouse: " + line)
+            if not a.quiet:
+                try:
+                    ml.speak(line)
+                except Exception as e:
+                    ml.say("  (speech failed: %s)" % e)
+    tt = threading.Thread(target=talker, daemon=True); tt.start()
+
+    t0, last_pivot_end, seen, last_comment = time.time(), 0.0, [], 0.0
+    dock_seen, docking_sent = [], False
+    blocked_n, open_start, close_n = 0, None, 0       # "blocked" streak; find-open: edge map when the open streak began
+    homing, homing_t0, open_streak = False, 0.0, 0     # --dock-at-end phase
+    HOMING_MAX, OPEN_NEEDED = 90, 2
+    goal_hits, last_goal_seen, scan_left, arrived = [], time.time(), 0, False   # --goal mode
+    GOAL_STEER = {"left": -30, "center": 0, "right": 30}   # firmer than roam steer (±18)
+    goal_side, goal_side_t = None, 0.0                    # last side the goal was seen on
+
+    def goal_turn_side(default):
+        """Turn toward where the goal was last seen (within 30 s), else `default`."""
+        return goal_side if (a.goal and goal_side and time.time() - goal_side_t < 30) else default
+    next_narrate = time.time() + min(10.0, a.narrate) if a.narrate > 0 else float("inf")
+    stats = {"cycles": 0, "edges": 0, "obstacles": 0, "stalls": 0, "stuck": 0, "wanders": 0, "blind": 0, "corners": 0,
+             "cruise": 0}
+    run_start, longest = None, 0.0     # current / longest straight cruise (seconds)
+
+    def end_run():
+        nonlocal run_start, longest
+        if run_start is not None:
+            longest = max(longest, time.time() - run_start)
+            run_start = None
+    recent = []          # (time, thing) sightings; comment only if seen twice within 6 s
+    hist, next_wander = [], time.time() + random.uniform(*WANDER)
+
+    blocks = []          # times of recent obstacle/stuck events (one escape sequence)
+    escape_side = None   # keep turning the SAME way during an escape (no left-right dithering)
+
+    def pivot(side):
+        """Escape sequence (2026-12-11 fix: before, ANY 2 blocks within 8 s meant reverse + 180, and
+        in clutter the view after a pivot is often blocked too, so he spun in place 10x in 3 min).
+        Now: 1st block -> 90° toward the open side; 2nd and 3rd -> another 90° the SAME way (he
+        sweeps round until a way opens); only the 4th block in a row -> reverse out + 180."""
+        nonlocal last_pivot_end, hist, blocks, escape_side
+        now = time.time()
+        blocks = [b for b in blocks if now - b < ESCAPE_WINDOW] + [now]
+        if len(blocks) == 1 or escape_side is None:
+            escape_side = side
+        side, turns = escape_side, 1
+        if len(blocks) >= BOXED_AFTER:
+            turns = 2
+            stats["corners"] += 1
+            ml.say("  boxed in (%d blocks in a row) -> reverse out + turn 180" % len(blocks))
+            pub.send("ebo/move/vector", json.dumps(BACKOUT))
+            time.sleep(BACKOUT["hold"] + 0.4)
+            blocks, escape_side = [], None
+        elif len(blocks) > 1:
+            ml.say("  escape: block %d in a row -> keep turning %s" % (len(blocks), side))
+        for _ in range(turns):
+            pub.send("ebo/move/vector", json.dumps(dict(PIVOT, rx=-PIVOT["rx"] if side == "left" else PIVOT["rx"])))
+            time.sleep(PIVOT["hold"] + 0.6)
+        last_pivot_end, hist = time.time(), []
+
+    def turn90(side):
+        """Plain 90° look-around pivot (not an obstacle escape)."""
+        nonlocal last_pivot_end, hist
+        pub.send("ebo/move/vector", json.dumps(dict(PIVOT, rx=-PIVOT["rx"] if side == "left" else PIVOT["rx"])))
+        time.sleep(PIVOT["hold"] + 0.6)
+        last_pivot_end, hist = time.time(), []
+
+    if a.find_open:
+        homing, homing_t0 = True, time.time()            # reuse the open-floor search, but stop there
+        ml.say("FIND OPEN FLOOR - first moving %s" % a.start)
+        if a.start != "none":
+            pub.send("ebo/move/vector", json.dumps({"ly": -80 if a.start == "forward" else 80, "hold": 2.5}))
+            time.sleep(2.9); pub.stop(); time.sleep(0.5)
+        last_pivot_end = time.time()
+    if a.goal:
+        ml.say("GOAL: find the %s - first moving %s" % (a.goal, a.start))
+        if a.start != "none":
+            pub.send("ebo/move/vector", json.dumps({"ly": -80 if a.start == "forward" else 80, "hold": 2.5}))
+            time.sleep(2.9); pub.stop(); time.sleep(0.5)
+        last_pivot_end, scan_left = time.time(), 4
+    try:
+        while True:
+            if time.time() - t0 >= a.seconds and not homing:
+                if a.goal:
+                    ml.say("time up - did not reach the %s" % a.goal)
+                if not a.dock_at_end:
+                    break
+                homing, homing_t0, next_narrate = True, time.time(), float("inf")
+                ml.say("TIME UP -> heading for open floor, then return-to-dock")
+            if homing and a.find_open and time.time() - homing_t0 > a.seconds:
+                ml.say("no open floor found in %.0fs - stopping" % a.seconds); pub.stop()
+                break
+            if homing and time.time() - homing_t0 > HOMING_MAX:
+                ml.say("no open floor found in %ds - sending return-to-dock from here" % HOMING_MAX)
+                pub.stop(); time.sleep(1.0); pub.send("ebo/dock", "1"); docking_sent = True
+                break
+            f = frames.fresh(after=last_pivot_end)
+            if f is None:
+                pub.stop(); stats["stalls"] += 1
+                time.sleep(0.3)
+                continue
+            tc = time.time()
+            res = {}
+            if a.table:
+                th = threading.Thread(target=lambda: res.__setitem__("surf", mf.surface_ahead(f)))
+                th.start()
+            else:
+                res["surf"], th = True, None
+            res_look = look(f, want_dock=a.find_dock, goal=a.goal or None)
+            if th:
+                th.join()
+            dbg_frame(f)
+            if res_look is None:
+                pub.stop(); stats["blind"] += 1
+                ml.say("vision slow/failed (%.1fs) -> STOP and wait" % (time.time() - tc))
+                time.sleep(0.5)
+                continue
+            if a.find_dock:
+                obstacle, steer, thing, path, dock = res_look
+                thing = ""                       # quiet search: no comments
+                now = time.time()
+                dock_seen = [t for t in dock_seen if now - t < 5] + ([now] if dock else [])
+                if dock:
+                    ml.say("  dock spotted (%d in 5 s)" % len(dock_seen))
+                if len(dock_seen) >= 2 and quick_yes(f, "small robot charging dock or charging base"):
+                    pub.stop(); time.sleep(1.0)
+                    pub.send("ebo/dock", "1")    # NO move/stop after this: it would cancel docking
+                    docking_sent = True
+                    ml.say("DOCK confirmed -> sent return-to-base; hands off")
+                    break
+            elif a.goal:
+                obstacle, steer, thing, path, goal_pos, goal_close = res_look
+                thing = ""                       # stay focused: no comments
+                now = time.time()
+                if goal_pos != "none":
+                    if goal_pos != "center":
+                        goal_side, goal_side_t = goal_pos, now
+                    elif goal_side:
+                        goal_side_t = now
+                    goal_hits = [t for t in goal_hits if now - t < 6] + [now]
+                    last_goal_seen, scan_left = now, 0
+                    ml.say("  %s seen: %s%s" % (a.goal, goal_pos, "  CLOSE" if goal_close else ""))
+                close_n = close_n + 1 if goal_close else 0
+                if close_n >= 2:
+                    # 2026-12-14: up close the goal fills the frame and the small quick_yes model said "no"
+                    # to the cello case he was touching. Two CLOSE reads in a row from the main model = arrived.
+                    pub.stop(); arrived = True
+                    ml.say("ARRIVED at the %s (close on %d checks in a row, %.0fs)" % (a.goal, close_n, time.time() - t0))
+                    break
+                if (goal_pos != "none" and len(goal_hits) >= 2
+                        and (goal_close or (obstacle and goal_pos == "center"))):
+                    pub.stop()
+                    if quick_yes(f, a.goal):
+                        arrived = True
+                        ml.say("ARRIVED at the %s (%.0fs)" % (a.goal, time.time() - t0))
+                        break
+                    ml.say("  (double-check said that's not a %s - carrying on)" % a.goal)
+                    goal_hits = []
+                if goal_pos == "none" and scan_left > 0:
+                    ts = goal_turn_side("right")
+                    ml.say("  look-around: no %s here -> turn %s (%d left)" % (a.goal, ts, scan_left - 1))
+                    scan_left -= 1; pub.stop(); turn90(ts)
+                    continue
+                if goal_pos == "none" and now - last_goal_seen > 25:
+                    scan_left, last_goal_seen = 4, now
+                    ml.say("  no %s for 25 s -> another look-around" % a.goal)
+            else:
+                obstacle, steer, thing, path = res_look
+            stats["cycles"] += 1
+            dt = time.time() - tc
+            blocked_n = blocked_n + 1 if path == "blocked" else 0
+            if blocked_n >= BLOCKED_STREAK and not obstacle:
+                ml.say("  path blocked %d checks in a row -> treat as obstacle" % blocked_n)
+                obstacle, blocked_n = True, 0
+            if not res.get("surf", False) or obstacle:
+                why = "edge" if not res.get("surf", False) else "obstacle"
+                stats["edges" if why == "edge" else "obstacles"] += 1
+                end_run()
+                pub.stop()
+                side = goal_turn_side("left" if steer == "left" else "right")
+                ml.say("%s (%.1fs) -> stop + pivot %s" % (why.upper(), dt, side))
+                pivot(side)
+                continue
+            # stuck? (wheels turning, view not changing - e.g. snagged on a table leg at his side)
+            now, tn = time.time(), ethumb(f)
+            old = [h for h in hist if now - h[0] >= STUCK_WINDOW]
+            d = ediff(old[-1][1], tn) if old else None
+            if d is not None:
+                if d < STUCK_DIFF:
+                    stats["stuck"] += 1
+                    end_run()
+                    side = goal_turn_side(random.choice(("left", "right")))
+                    ml.say("STUCK (view Δ=%.1f over %.0fs) -> back up + pivot %s" % (d, now - old[-1][0], side))
+                    pub.stop()
+                    pub.send("ebo/move/vector", json.dumps(BACKUP))
+                    time.sleep(BACKUP["hold"] + 0.4)
+                    pivot(side)
+                    continue
+            hist = [h for h in hist if now - h[0] < STUCK_WINDOW + 2] + [(now, tn)]
+            if a.goal and goal_pos != "none":
+                end_run()
+                pub.drive(-speed, GOAL_STEER[goal_pos])
+                ml.say("toward %s: %-6s (%.1fs)" % (a.goal, goal_pos, dt))
+                continue
+            if homing:
+                open_streak = open_streak + 1 if path == "open" else 0
+                if open_streak == 1:
+                    open_start = tn
+                moved = ediff(open_start, tn) if open_streak >= 2 else None
+                if a.find_open and open_streak >= 3 and (moved is None or moved < OPEN_MOVE_MIN):
+                    ml.say("  'open' x%d but view barely moved (edge Δ=%s) - not trusting it yet"
+                           % (open_streak, "?" if moved is None else "%.1f" % moved))
+                if open_streak >= 3 and a.find_open and moved is not None and moved >= OPEN_MOVE_MIN:
+                    pub.stop()
+                    ml.say("IN OPEN FLOOR (%d open views in a row while moving, edge Δ=%.1f, %.0fs) -> stopped"
+                           % (open_streak, moved, time.time() - t0))
+                    break
+                if open_streak >= OPEN_NEEDED:
+                    pub.stop(); time.sleep(1.0)
+                    pub.send("ebo/dock", "1")    # NO move/stop after this: it would cancel docking
+                    docking_sent = True
+                    ml.say("in open floor (%d open views in a row) -> sent return-to-dock; hands off"
+                           % open_streak)
+                    break
+            if path == "open":
+                # cruise: dead straight, no steering or wander (they add up and make him circle)
+                if run_start is None:
+                    run_start = now
+                stats["cruise"] += 1
+                pub.drive(-speed, 0)
+                ml.say("cruise   (%.1fs, %.0fs straight)%s" % (dt, now - run_start,
+                                                              ("  sees: " + thing) if thing else ""))
+                next_wander = max(next_wander, now + WANDER[0] / 2)
+                steer = "cruise"
+            else:
+                end_run()
+            rx = STEER.get(steer, 0)
+            if steer == "cruise":
+                pass
+            elif steer == "straight" and now > next_wander:
+                steer = random.choice(("left", "right")) + "*"
+                rx = WANDER_RX if steer.startswith("right") else -WANDER_RX
+                stats["wanders"] += 1
+                next_wander = now + random.uniform(*WANDER)
+            if steer != "cruise":
+                pub.drive(-speed, rx)
+                ml.say("drive %-8s (%.1fs, path %s)%s" % (steer, dt, path, ("  sees: " + thing) if thing else ""))
+            if now >= next_narrate and talk.empty():
+                talk.put((NARRATE, f)); last_comment = time.time()
+                next_narrate = now + a.narrate
+            if thing:
+                recent = [r for r in recent if now - r[0] < 6] + [(now, thing.lower())]
+            if (thing and sum(1 for r in recent if r[1] == thing.lower()) >= 2
+                    and thing.lower() not in (s.lower() for s in seen) and time.time() - last_comment > 12):
+                seen.append(thing); last_comment = time.time()
+                talk.put((thing, f))
+    finally:
+        end_run()
+        if not docking_sent:
+            pub.stop()
+        frames.run_ok = False
+        kill_reader()
+    talk.put(None); tt.join(timeout=60)
+    if a.goal and arrived and not a.quiet:
+        try:
+            ml.speak("I found the %s!" % a.goal)
+        except Exception as e:
+            ml.say("  (speech failed: %s)" % e)
+    if a.find_dock or a.dock_at_end:
+        if not docking_sent:
+            ml.say("dock not found in %.0fs - stopped where he is" % (time.time() - t0))
+        else:
+            since, result = time.time(), "no charger contact within 5 min"
+            while time.time() - since < 300:
+                time.sleep(3)
+                L = ml.sh(["docker", "logs", "--since", "%ds" % (time.time() - since + 5), C])
+                L = (L.stdout + L.stderr).decode(errors="replace")
+                if "robot is on the charger" in L:
+                    result = "DOCKED - on the charger after %.0fs" % (time.time() - since); break
+                if "cancelling the sleep-on-dock" in L:
+                    result = "docking was cancelled by a drive command"; break
+            ml.say(result)
+    pub.close()
+    kill_reader()        # belt and braces: no in-container reader may outlive the run
+    ml.say("done in %.0fs: %d decision cycles (%.1f/s), %d edge, %d obstacle, %d stuck, %d corner 180s, %d wander turns, "
+           "%d camera stalls, %d blind stops, %d cruise cycles, longest straight run %.1fs"
+           % (time.time() - t0, stats["cycles"], stats["cycles"] / max(1, time.time() - t0),
+              stats["edges"], stats["obstacles"], stats["stuck"], stats["corners"], stats["wanders"], stats["stalls"],
+              stats["blind"], stats["cruise"], longest))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:
+        ml.say("error: %s — sending stop" % e)
+        ml.mqtt('import paho.mqtt.publish as m\nfor _ in range(3): m.single("ebo/move/stop", "1", '
+                'hostname="127.0.0.1", port=1883, qos=1)')
+        sys.exit(1)

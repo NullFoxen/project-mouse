@@ -1,0 +1,21 @@
+# Never commit: secrets, runtime data, recordings, models, probing tools
+.secrets/
+data/
+debug-live/
+*.wav
+*.onnx
+*.onnx.json
+*.apk
+apks/
+frida/
+options.json
+api_token
+*.jsonl
+*.log
+*.bak*
+*.before-*
+*.WORKING*
+__pycache__/
+.venv*/
+*.tar.gz
+*.tgz

@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""mouse-explore — Mouse wanders a little: look -> decide -> short move -> check, with comments.
+
+Each step: live frame -> qwen3-vl:4b-instruct returns JSON {forward_clear, suggestion, interesting}
+-> forward hop (~8 in) or 90° pivot left/right -> verify the view changed (no change after a hop =
+blocked, so turn next). When he sees something new, the `mouse` personality says one short line
+(at most every other step). A short spoken summary at the end.
+
+Reuses mouse-look's helpers (frame grab, thumbnail diff, MQTT, Ollama chat, Piper/ebo/talk).
+Bounded: N steps (default 6), every move <= 1 s hold; Ctrl+C sends stop. Frames stay in memory.
+
+Usage: mouse-explore [--steps N] [--quiet]
+"""
+import argparse, base64, json, signal, sys, time, urllib.request
+from importlib.machinery import SourceFileLoader
+
+ml = SourceFileLoader("mouselook", "/home/YOUR_USER/mouse-bridge/mouse-look").load_module()
+
+HOP = {"ly": -100, "hold": 1.0}                  # ~8 in forward (full stick, speed setting 26)
+PIVOT = {"right": {"rx": 50, "hold": 0.6},       # heading-mode pivot, ~90° (see mouse-look)
+         "left": {"rx": -50, "hold": 0.6}}
+BLOCKED_MAX = 4.0                                 # thumbnail Δ below this after a hop = didn't move
+
+
+def move(vec):
+    ml.mqtt("""
+import time, warnings; warnings.filterwarnings("ignore")
+import paho.mqtt.client as mqtt
+c = mqtt.Client(); c.connect("127.0.0.1", 1883); c.loop_start()
+c.publish("ebo/move/vector", %r, qos=1).wait_for_publish()
+time.sleep(%f)
+for _ in range(3):
+    c.publish("ebo/move/stop", "1", qos=1).wait_for_publish(); time.sleep(0.1)
+c.loop_stop(); c.disconnect()
+""" % (json.dumps(vec), vec["hold"] + 0.3))
+    time.sleep(0.8)
+
+
+def stop_now(*_):
+    try:
+        ml.mqtt('import paho.mqtt.publish as m\nfor _ in range(3): m.single("ebo/move/stop", "1", '
+                'hostname="127.0.0.1", port=1883, qos=1)')
+    finally:
+        ml.say("stopped (Ctrl+C)")
+        sys.exit(130)
+
+
+def assess(jpeg):
+    """Vision model -> dict(forward_clear: bool, suggestion: str, interesting: str)."""
+    prompt = ("You are the eyes of a small wheeled robot about 10 cm tall, looking straight ahead. "
+              "Reply with JSON only, with these keys:\n"
+              '"forward_clear": true if the space directly ahead (about 30 cm) is open floor or '
+              "tabletop with no object, wall or furniture in the way, else false;\n"
+              '"suggestion": "forward", "left" or "right" - the best way to go to explore;\n'
+              '"interesting": a short phrase naming the most interesting thing clearly visible '
+              '(a person, pet, or notable object), or "" if nothing stands out. Do not guess.')
+    body = {"model": ml.VISION, "stream": False, "think": False, "keep_alive": "10m", "format": "json",
+            "messages": [{"role": "user", "content": prompt,
+                          "images": [base64.b64encode(jpeg).decode()]}]}
+    req = urllib.request.Request(ml.OLLAMA, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    raw = json.load(urllib.request.urlopen(req, timeout=120))["message"]["content"]
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        d = {}
+    sug = str(d.get("suggestion", "right")).lower()
+    return {"forward_clear": bool(d.get("forward_clear", False)),
+            "suggestion": sug if sug in ("forward", "left", "right") else "right",
+            "interesting": str(d.get("interesting") or "").strip()}
+
+
+def remark(thing):
+    return ml.chat(ml.PERSONA, "You are exploring the room on your own. You just spotted: %s. "
+                   "Say one short, natural sentence about it, in character. Only mention what is "
+                   "named here. Plain spoken words only, no emoji or symbols." % thing)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Mouse explores a little and comments on what he sees.")
+    ap.add_argument("--steps", type=int, default=6, choices=range(1, 21))
+    ap.add_argument("--quiet", action="store_true", help="print remarks, don't speak them")
+    a = ap.parse_args()
+    signal.signal(signal.SIGINT, stop_now)
+
+    w = ml.sh(["/home/YOUR_USER/mouse-bridge/mouse-wake"], timeout=200)
+    if w.returncode != 0:
+        ml.say("mouse-wake failed (exit %d) — not moving." % w.returncode)
+        return 1
+
+    t0, seen, log, last_remark, blocked = time.time(), [], [], -9, False
+    frame = ml.grab()
+    for step in range(1, a.steps + 1):
+        t = time.time()
+        v = assess(frame)
+        ml.say("step %d (%.1fs): clear=%s suggest=%s interesting=%r"
+               % (step, time.time() - t, v["forward_clear"], v["suggestion"], v["interesting"]))
+
+        thing = v["interesting"]
+        if thing and thing.lower() not in (s.lower() for s in seen) and step - last_remark >= 2:
+            seen.append(thing)
+            line = remark(thing)
+            ml.say("Mouse: " + line)
+            if not a.quiet:
+                ml.speak(line)
+            last_remark = step
+        elif thing and thing.lower() not in (s.lower() for s in seen):
+            seen.append(thing)
+
+        if v["forward_clear"] and not blocked:
+            action = "forward"
+        else:
+            action = v["suggestion"] if v["suggestion"] in ("left", "right") else "right"
+        move(HOP if action == "forward" else PIVOT[action])
+        new = ml.grab()
+        diff = ml.changed(frame, new)
+        blocked = action == "forward" and diff is not None and diff < BLOCKED_MAX
+        log.append(action + (" (blocked)" if blocked else ""))
+        ml.say("  -> %s, view change Δ=%s%s" % (action, "?" if diff is None else "%.1f" % diff,
+                                                 "  BLOCKED - will turn next" if blocked else ""))
+        frame = new
+
+    summary = ml.chat(ml.PERSONA, "You just explored the room on your own for a few moments. "
+                      "Your moves were: %s. Things you noticed: %s. In one or two short sentences, "
+                      "tell everyone about your little adventure. Only mention things listed here. "
+                      "Plain spoken words only, no emoji or symbols."
+                      % (", ".join(log), "; ".join(seen) or "nothing in particular"))
+    ml.say("Mouse: " + summary)
+    if not a.quiet:
+        ml.speak(summary)
+    ml.say("done in %.0fs — moves: %s" % (time.time() - t0, ", ".join(log)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as e:
+        ml.say("error: %s — sending stop" % e)
+        try:
+            stop_now()
+        except SystemExit:
+            pass
+        sys.exit(1)

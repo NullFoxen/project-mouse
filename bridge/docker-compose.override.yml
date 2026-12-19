@@ -1,0 +1,4 @@
+services:
+  ebo-engine:
+    image: ebo-engine:audio-fix-test
+    restart: "no"

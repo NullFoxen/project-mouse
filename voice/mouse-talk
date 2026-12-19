@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euo pipefail
+
+if [ "$#" -eq 0 ]; then
+    echo 'Usage: ~/mouse-voice/mouse-talk "Your message"'
+    exit 1
+fi
+
+MESSAGE="$*"
+VOICE_DIR="$HOME/mouse-voice"
+
+echo "Mouse is thinking..."
+
+REPLY=$(python3 - "$MESSAGE" <<'PYTHON'
+import json
+import sys
+from urllib.request import Request, urlopen
+
+payload = json.dumps({
+    "model": "mouse",
+    "prompt": sys.argv[1],
+    "stream": False,
+    "think": False
+}).encode("utf-8")
+
+request = Request(
+    "http://127.0.0.1:11434/api/generate",
+    data=payload,
+    headers={"Content-Type": "application/json"}
+)
+
+with urlopen(request, timeout=120) as response:
+    reply = json.load(response)["response"]
+
+print(reply.strip())
+PYTHON
+)
+REPLY=$(printf '%s' "$REPLY" | python3 -c 'import sys; print(" ".join(sys.stdin.read().split()))')
+
+echo
+REPLY=${REPLY//\*/}
+echo "Mouse: $REPLY"
+echo
+
+"$VOICE_DIR/.venv/bin/python" -m piper \
+    --data-dir "$VOICE_DIR/models" \
+    -m en_GB-northern_english_male-medium \
+    -f "$VOICE_DIR/mouse_reply.wav" \
+    -- "$REPLY"
+
+echo "Audio ready: $VOICE_DIR/mouse_reply.wav"

@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""mouse-look — Mouse turns in a circle, looks in each direction, and tells you what he saw.
+
+Pipeline per direction: RTSP frame (inside ebo-engine) -> qwen3-vl:4b-instruct describes it ->
+turn ~90° right (bounded move + 3x stop) -> check the view actually changed.
+Then the `mouse` personality model summarises, Piper speaks it, ebo/talk plays it.
+
+Frames are piped in memory, never written to disk. Moves stay within the standing limits
+(<= 2 s hold, moderate turn rate, laser untouched). Uses `docker exec`, never docker compose.
+
+Usage: mouse-look [--directions N] [--quiet]   (--quiet = don't speak, just print)
+"""
+import argparse, base64, json, subprocess, sys, time, urllib.request
+
+C = "ebo-engine"
+RTSP = "rtsp://127.0.0.1:8554/ebo"
+VISION = "qwen3-vl:4b-instruct"
+PERSONA = "mouse"
+OLLAMA = "http://127.0.0.1:11434/api/chat"
+# Single-joystick heading mode (buttons=0): rx=50 alone = "face right", so the robot PIVOTS a clean
+# 90° and then drives forward for whatever is left of the hold. 0.6 s = full pivot, minimal roll
+# (tested 2026-11-20; 1.0 s added ~6 in of forward roll). Air 2 ignores ebo/rotate/set.
+TURN = {"rx": 50, "hold": 0.6}
+CHANGE_MIN = 8.0                         # mean |Δ| on a 32x18 gray thumbnail; turned view >> this
+VOICE_DIR = "/home/YOUR_USER/mouse-voice"
+WAV_HOST = "/home/YOUR_USER/mouse-bridge/data/mouse_look.wav"
+WAV_CONT = "/data/mouse_look.wav"
+
+
+def say(msg):
+    # label with the running script's name (mouse-look, mouse-explore, mouse-find share this helper)
+    name = (sys.argv[0].rsplit("/", 1)[-1] or "mouse-look") if sys.argv and sys.argv[0] else "mouse-look"
+    print("[%s %s] %s" % (name, time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def sh(args, inp=None, timeout=30):
+    return subprocess.run(args, input=inp, capture_output=True, timeout=timeout)
+
+
+def grab():
+    """One JPEG frame (640 px wide) from the bridge's RTSP stream, as bytes."""
+    r = sh(["docker", "exec", C, "timeout", "10", "ffmpeg", "-hide_banner", "-loglevel", "fatal",
+            "-rtsp_transport", "tcp", "-i", RTSP, "-an", "-frames:v", "1", "-vf", "scale=640:-2",
+            "-f", "mjpeg", "pipe:1"])
+    if r.returncode != 0 or not r.stdout:
+        raise RuntimeError("could not grab a camera frame (is the bridge awake?)")
+    return r.stdout
+
+
+def thumb(jpeg):
+    """32x18 grayscale bytes of a frame, decoded by the container's ffmpeg (no host deps)."""
+    r = sh(["docker", "exec", "-i", C, "ffmpeg", "-hide_banner", "-loglevel", "fatal", "-i", "pipe:0",
+            "-vf", "scale=32:18,format=gray", "-f", "rawvideo", "pipe:1"], inp=jpeg)
+    return r.stdout
+
+
+def changed(a, b):
+    ta, tb = thumb(a), thumb(b)
+    if not ta or len(ta) != len(tb):
+        return None
+    return sum(abs(x - y) for x, y in zip(ta, tb)) / len(ta)
+
+
+def mqtt(script):
+    r = sh(["docker", "exec", "-i", C, "python", "-"], inp=script.encode())
+    if r.returncode != 0:
+        raise RuntimeError("MQTT publish failed: %s" % r.stderr.decode()[-300:])
+
+
+def turn():
+    mqtt("""
+import time, warnings; warnings.filterwarnings("ignore")
+import paho.mqtt.client as mqtt
+c = mqtt.Client(); c.connect("127.0.0.1", 1883); c.loop_start()
+c.publish("ebo/move/vector", %r, qos=1).wait_for_publish()
+time.sleep(%f)
+for _ in range(3):
+    c.publish("ebo/move/stop", "1", qos=1).wait_for_publish(); time.sleep(0.1)
+c.loop_stop(); c.disconnect()
+""" % (json.dumps(TURN), TURN["hold"] + 0.3))
+    time.sleep(0.8)   # let the robot settle and the stream catch up
+
+
+def chat(model, content, images=None, timeout=180):
+    msg = {"role": "user", "content": content}
+    if images:
+        msg["images"] = [base64.b64encode(i).decode() for i in images]
+    body = {"model": model, "stream": False, "think": False, "keep_alive": "10m", "messages": [msg]}
+    req = urllib.request.Request(OLLAMA, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    out = json.load(urllib.request.urlopen(req, timeout=timeout))["message"]["content"]
+    return " ".join(out.replace("*", "").split())
+
+
+def describe(jpeg):
+    # Honesty rules: the 4B model invented a "dog" (a white blanket) and "sunlight" (lamp flare).
+    return chat(VISION, "This is a view from a small robot's camera, about 10 cm off the ground. "
+                "In one sentence, describe only what you can clearly see: people and the main objects. "
+                "Do not guess. Only mention an animal if one is clearly visible. Do not describe the "
+                "time of day or lighting. If something is unclear, call it an object.",
+                [jpeg])
+
+
+def speak(text):
+    r = sh([VOICE_DIR + "/.venv/bin/python", "-m", "piper", "--data-dir", VOICE_DIR + "/models",
+            "-m", "en_GB-northern_english_male-medium", "-f", WAV_HOST, "--", text], timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("Piper failed")
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    mqtt('import paho.mqtt.publish as m; m.single("ebo/talk", payload=%r, hostname="127.0.0.1", '
+         'port=1883, qos=1)' % WAV_CONT)
+    for _ in range(90):   # wait for the bridge to report playback finished
+        time.sleep(1)
+        logs = sh(["docker", "logs", "--since", since, C]).stdout.decode(errors="replace") + \
+               sh(["docker", "logs", "--since", since, C]).stderr.decode(errors="replace")
+        if "[talk] done" in logs:
+            return True
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Mouse looks around and describes what he sees.")
+    ap.add_argument("--directions", type=int, default=4, choices=range(1, 9))
+    ap.add_argument("--quiet", action="store_true", help="print the summary, don't speak it")
+    a = ap.parse_args()
+
+    w = sh(["/home/YOUR_USER/mouse-bridge/mouse-wake"], timeout=200)
+    if w.returncode != 0:
+        say("mouse-wake failed (exit %d) — not moving." % w.returncode)
+        print(w.stdout.decode()[-500:])
+        return 1
+
+    views, t0 = [], time.time()
+    frame = grab()
+    for d in range(1, a.directions + 1):
+        t = time.time()
+        desc = describe(frame)
+        views.append(desc)
+        say("view %d (%.1fs): %s" % (d, time.time() - t, desc))
+        turn()
+        new = grab()
+        diff = changed(frame, new)
+        if diff is not None and diff < CHANGE_MIN:
+            say("view barely changed (Δ=%.1f) — turn may not have happened; retrying once" % diff)
+            turn()
+            new = grab()
+            diff = changed(frame, new)
+            if diff is not None and diff < CHANGE_MIN:
+                say("still no change (Δ=%.1f) — Mouse seems stuck; stopping the look-around" % diff)
+                break
+        frame = new
+
+    listing = "\n".join("%d) %s" % (i + 1, v) for i, v in enumerate(views))
+    summary = chat(PERSONA, "You just turned around in a circle and looked through your camera. "
+                   "Here is what you saw in each direction:\n" + listing +
+                   "\nIn two or three short sentences, tell everyone what you saw on your look around. "
+                   "Only mention things listed above; do not add anything new or make claims about "
+                   "what is absent. If any view includes a person, do not say nobody was around. "
+                   "Plain spoken words only, no emoji or symbols.")
+    say("Mouse: " + summary)
+    if not a.quiet:
+        played = speak(summary)
+        say("spoken" if played else "sent to speaker, but no playback-done seen")
+    say("done in %.0fs" % (time.time() - t0))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        say("error: %s" % e)
+        sys.exit(1)

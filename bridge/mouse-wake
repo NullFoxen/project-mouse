@@ -1,0 +1,76 @@
+#!/bin/bash
+# mouse-wake — wake Mouse by giving the bridge a FRESH process.
+#
+# Why: on 2026-11-15, fresh bridge starts reliably brought back video + mic, while
+# in-process rejoins (ebo/wake, ebo/camera/set) either skipped video or froze the
+# Agora SDK ("[xdump] handle thread hang event"). So waking = restart the bridge
+# process inside the existing ebo-engine container; run.sh relaunches it in ~15 s.
+#
+# Does NOT use docker compose, rebuild, or touch ebo-engine-rtc-backup.
+# Usage: mouse-wake            # skip if already live, otherwise restart bridge
+#        mouse-wake --force    # restart even if it looks live
+# Exit:  0 = video + mic live, 1 = failed, 2 = video live but mic not confirmed
+set -uo pipefail
+
+C=ebo-engine
+PAT='^python /app/ebo_bridge.py'
+TIMEOUT=150         # seconds to wait for video + mic (covers two in-process 429 login retries)
+FORCE=0
+[ "${1:-}" = "--force" ] && FORCE=1
+
+say() { echo "[mouse-wake $(date +%T)] $*"; }
+alive() { docker exec "$C" pgrep -f "$PAT" >/dev/null 2>&1; }
+
+if ! docker info >/dev/null 2>&1; then
+    say "Docker is not available — start Docker Desktop first."; exit 1
+fi
+
+T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+if [ "$(docker inspect -f '{{.State.Running}}' "$C" 2>/dev/null)" != "true" ]; then
+    say "container $C is stopped — starting it (fresh start)"
+    docker start "$C" >/dev/null || { say "docker start failed"; exit 1; }
+else
+    # Already live? = encoder running + video stats in the last 45 s + no disconnect since.
+    if [ $FORCE -eq 0 ] \
+       && docker exec "$C" pgrep -x ffmpeg >/dev/null 2>&1 \
+       && docker logs --since 45s "$C" 2>&1 | grep -q '\[video\] source' \
+       && ! docker logs --since 45s "$C" 2>&1 | grep -qE '\[RTC\] disconnected|xdump'; then
+        say "Mouse is already awake (video streaming) — nothing to do. Use --force to restart anyway."
+        exit 0
+    fi
+    say "stopping bridge process (graceful)"
+    docker exec "$C" pkill -f "$PAT" >/dev/null 2>&1
+    for i in $(seq 1 10); do sleep 1; alive || break; done
+    if alive && ! docker logs --since "$T0" "$C" 2>&1 | grep -q 'restarting in'; then
+        say "bridge did not exit (likely frozen SDK) — force-killing"
+        docker exec "$C" pkill -9 -f "$PAT" >/dev/null 2>&1
+    fi
+fi
+
+say "waiting for the bridge to reconnect (first cloud login often gets a harmless 429 + retry)…"
+video=0; mic=0
+end=$(( $(date +%s) + TIMEOUT ))
+while [ "$(date +%s)" -lt "$end" ]; do
+    sleep 2
+    L=$(docker logs --since "$T0" "$C" 2>&1)
+    # Proof = real data, not setup/status lines: "bridge running" and "ROBOT MIC OPENED" can both
+    # appear while no frames/audio ever arrive (seen 2026-11-16: dead audio after "MIC OPENED").
+    [ $video -eq 0 ] && grep -q '\[video\] first decoded frame' <<<"$L" && { video=1; say "video live (first frame decoded)"; }
+    [ $mic -eq 0 ] && grep -q 'first remote audio DECODED' <<<"$L" && { mic=1; say "mic audio arriving (first audio decoded)"; }
+    if grep -q 'xdump' <<<"$L"; then say "Agora SDK hang detected during wake — try mouse-wake --force"; exit 1; fi
+    # H11 safety net: run.sh fell back to control-only (no camera/mic) after quick native crashes.
+    # Since the 2026-12-11 run.sh fix that lasts only until the next restart, so --force recovers it.
+    if grep -q 'with A/V — control only' <<<"$L"; then
+        say "camera + mic were DISABLED by the supervisor after repeated quick crashes (control only)."
+        say "run: mouse-wake --force   (restarts with camera + mic; old run.sh needs: docker restart $C)"
+        exit 1
+    fi
+    [ "${retry_said:-0}" -eq 0 ] && grep -q 'cloud login failed (attempt' <<<"$L" && {
+        retry_said=1; say "cloud login refused (usually the harmless 429) — bridge is retrying in-process"; }
+    [ $video -eq 1 ] && [ $mic -eq 1 ] && { say "Mouse is awake (video + mic)."; exit 0; }
+done
+
+if [ $video -eq 1 ]; then say "video live but mic not confirmed within ${TIMEOUT}s"; exit 2; fi
+say "bridge did not come up within ${TIMEOUT}s — check: docker logs --tail 50 $C"
+exit 1

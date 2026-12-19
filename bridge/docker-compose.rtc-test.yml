@@ -1,0 +1,3 @@
+services:
+  ebo-engine:
+    image: ebo-engine:rtc-ready-test

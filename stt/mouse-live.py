@@ -1,0 +1,48 @@
+from faster_whisper import WhisperModel
+from pathlib import Path
+import subprocess
+
+home = Path.home()
+root = home / "mouse-bridge"
+recording = root / "data/mouse_live_input.wav"
+
+print("Loading Mouse's ears...", flush=True)
+model = WhisperModel("base.en", device="cpu", compute_type="int8")
+
+input("\nPress ENTER when ready to speak to Mouse... ")
+
+print("Recording for 7 seconds. Speak now!", flush=True)
+
+try:
+    subprocess.run([
+        "docker", "compose", "exec", "-T", "ebo-engine",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-rtsp_transport", "tcp",
+        "-i", "rtsp://127.0.0.1:8554/ebo",
+        "-map", "0:a:0", "-t", "7", "-vn",
+        "-ac", "1", "-ar", "16000",
+        "-c:a", "pcm_s16le",
+        "/data/mouse_live_input.wav"
+    ], cwd=root, check=True, timeout=20)
+except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+    print(f"Recording failed: {error}")
+    raise SystemExit(1)
+
+print("Mouse is understanding...", flush=True)
+
+segments, _ = model.transcribe(
+    str(recording),
+    language="en",
+    beam_size=5
+)
+
+heard = " ".join(s.text.strip() for s in segments).strip()
+print(f"Mouse heard: {heard or '(nothing)'}", flush=True)
+
+if heard:
+    subprocess.run(
+        [str(home / "mouse-voice/mouse-speak"), heard],
+        check=True
+    )
+else:
+    print("No speech detected. Mouse will remain quiet.")
