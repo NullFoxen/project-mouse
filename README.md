@@ -103,6 +103,11 @@ model weights, logs and robot-probing tools are **intentionally excluded**. Scri
   speech synthesis by **[Piper](https://github.com/rhasspy/piper)** (`en_GB-northern_english_male-medium`).
 - Developed with help from Claude (Anthropic).
 
+## License
+
+[MIT](LICENSE). Files in `bridge/ebo-patched/` are modified from
+[Playcolors-co/ha-enabot](https://github.com/Playcolors-co/ha-enabot), also MIT.
+
 ## Project docs
 
 [Setup](docs/SETUP.md) · [Usage](docs/USAGE.md) · [Architecture](docs/ARCHITECTURE.md) ·
