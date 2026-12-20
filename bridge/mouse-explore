@@ -65,7 +65,8 @@ def assess(jpeg):
     except ValueError:
         d = {}
     sug = str(d.get("suggestion", "right")).lower()
-    return {"forward_clear": bool(d.get("forward_clear", False)),
+    # 2026-12-19 review fix: only a real JSON true counts as clear (bool("false") is True)
+    return {"forward_clear": d.get("forward_clear") is True,
             "suggestion": sug if sug in ("forward", "left", "right") else "right",
             "interesting": str(d.get("interesting") or "").strip()}
 

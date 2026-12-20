@@ -3,6 +3,13 @@
 Dates are when changes were verified on the real robot.
 
 ## 2026-12-19
+- Code review fixes (offline-tested, not yet live-tested):
+  - Ctrl-C during return-to-dock no longer cancels docking; Ctrl-C no longer crashes on exit.
+  - `--find-open` stops in place instead of docking after 90 s.
+  - No false STUCK reversals after camera stalls or slow vision.
+  - Vision answers of `"false"`/`"true"` as text are read correctly (`mouse-explore` could
+    previously drive forward toward an obstacle).
+  - `tools/sync.sh` always scrubs home paths and runs its privacy check, even if a file is missing.
 - Public GitHub repository and documentation.
 
 ## 2026-12-15

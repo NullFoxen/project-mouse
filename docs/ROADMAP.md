@@ -21,9 +21,14 @@
 - [ ] Better look-alike handling in goal seeking (cello case vs. guitar case)
 
 ## Known issues
+
+From the 2026-12-19 code review, still open: bridge talk-after-rejoin is silent, reconnect storm
+after a failed token refresh, audio/video pipe race on encoder restart, in-container FFmpeg
+listeners outliving the STT scripts, `mouse-conversation-live.py` crashing on a single error,
+hands-free stage bugs, and the debug page missing a new run's first events.
+
 | Issue | Workaround |
 |---|---|
-| Ctrl-C on `mouse-roam` doesn't send an explicit stop | The bridge's movement lease stops him within ~1.5 s |
 | Occasional RTSP 404 after the robot sleeps | Run `mouse-wake` again |
 | First cloud login often gets HTTP 429 | Bridge retries automatically (~15–60 s) |
 | Short pivots (< 1.5 s) do almost nothing on carpet | Use ≥ 1.5 s pivots |

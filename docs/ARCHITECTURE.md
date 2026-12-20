@@ -66,7 +66,10 @@ WAV into the bridge's `/data` and publishes `ebo/talk`.
 - **Fail safe:** short movement leases; robot stops on script, host or network failure.
 - **No firmware changes** and no modification of the robot.
 - **Small, reversible changes:** timestamped backups before editing any working script.
-- **Privacy:** frames are kept in memory; recordings and credentials never leave the host.
+- **Privacy:** recordings and credentials never leave the host. Frames are read into memory;
+  during `mouse-roam`, the latest decision frame (`debug-live/latest.jpg`) and the vision model's
+  text replies (`debug-live/events.jsonl`) are written to disk for the debug page, which is
+  served only on localhost / the private tailnet.
 
 ## Performance notes (Dec 2026)
 | Measure | Value |

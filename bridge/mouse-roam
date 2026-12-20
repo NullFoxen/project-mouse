@@ -2,7 +2,8 @@
 """mouse-roam — smooth, continuous wandering with edge/obstacle avoidance and occasional comments.
 
 Instead of hop-stop-look, Mouse rolls continuously while a ~1 Hz decision loop steers him:
-  * a persistent RTSP reader keeps only the latest frame (in memory, never written to disk);
+  * a persistent RTSP reader keeps only the latest frame in memory (but each DECISION frame is
+    written to debug-live/latest.jpg and vision replies to debug-live/events.jsonl for mouse-debug);
   * a persistent MQTT publisher (one docker exec) sends commands with no per-command setup;
   * each cycle runs two vision questions in parallel on qwen3-vl:4b-instruct:
       - the proven SURFACE check (is the tabletop/floor visible along the bottom edge?),
@@ -135,6 +136,9 @@ class Frames(threading.Thread):
         return self.latest if self.latest and self.t > after and time.time() - self.t < max_age else None
 
 
+DOCK_SENT = False      # set once ebo/dock is published: after that, NO move/stop (it cancels docking)
+
+
 class Pub:
     """One long-lived MQTT publisher inside the container, fed lines 'topic<TAB>payload'."""
     CODE = ("import sys, paho.mqtt.client as m, warnings; warnings.filterwarnings('ignore')\n"
@@ -147,22 +151,32 @@ class Pub:
         self.p = subprocess.Popen(["docker", "exec", "-i", C, "python", "-u", "-c", self.CODE],
                                   stdin=subprocess.PIPE, text=True)
         self.lock = threading.Lock()
+        self.closed = False
 
     def send(self, topic, payload):
+        global DOCK_SENT
+        # 2026-12-19 review fix: never publish after close (Ctrl-C used to crash here with ValueError)
+        if self.closed:
+            return
         dbg_event("cmd", "%s %s" % (topic, payload))
         with self.lock:
             self.p.stdin.write("%s\t%s\n" % (topic, payload))
             self.p.stdin.flush()
+        if topic == "ebo/dock":
+            DOCK_SENT = True
 
     def drive(self, ly, rx):
         self.send("ebo/move/vector", json.dumps({"ly": ly, "rx": rx, "hold": LEASE}))
 
     def stop(self):
+        if DOCK_SENT:          # 2026-12-19 review fix: a stop after ebo/dock would cancel the dock run
+            return
         for _ in range(3):
             self.send("ebo/move/stop", "1")
             time.sleep(0.1)
 
     def close(self):
+        self.closed = True
         try:
             self.p.stdin.close(); self.p.wait(timeout=5)
         except Exception:
@@ -209,7 +223,9 @@ def look(jpeg, want_dock=False, goal=None):
     if path not in ("open", "short", "blocked"):
         path = "short"       # unknown -> careful (steer, no cruise)
     # 2026-12-14: "blocked" alone no longer stops him (it fired feet early); only obstacle_ahead does
-    out = (bool(d.get("obstacle_ahead", False)),
+    # 2026-12-19 review fix: the model sometimes answers "true"/"false" as strings; bool("false") is True
+    ob = d.get("obstacle_ahead", False)
+    out = (ob is True or str(ob).strip().lower() == "true",
            steer if steer in STEER else "straight", str(d.get("interesting") or "").strip(), path)
     if goal:
         g = str(d.get("goal", "none")).lower()
@@ -260,8 +276,8 @@ def main():
     frames.start()
 
     def shutdown(*_):
-        pub.stop(); frames.run_ok = False; kill_reader(); pub.close()
-        ml.say("stopped")
+        pub.stop(); frames.run_ok = False; kill_reader(); pub.close()   # stop() is skipped once ebo/dock was sent
+        ml.say("Ctrl-C: dock run already sent - leaving it to finish" if DOCK_SENT else "stopped")
         sys.exit(130)
     signal.signal(signal.SIGINT, shutdown)
 
@@ -394,13 +410,15 @@ def main():
             if homing and a.find_open and time.time() - homing_t0 > a.seconds:
                 ml.say("no open floor found in %.0fs - stopping" % a.seconds); pub.stop()
                 break
-            if homing and time.time() - homing_t0 > HOMING_MAX:
+            # 2026-12-19 review fix: --find-open must stop in place, never fall through to return-to-dock
+            if homing and not a.find_open and time.time() - homing_t0 > HOMING_MAX:
                 ml.say("no open floor found in %ds - sending return-to-dock from here" % HOMING_MAX)
                 pub.stop(); time.sleep(1.0); pub.send("ebo/dock", "1"); docking_sent = True
                 break
             f = frames.fresh(after=last_pivot_end)
             if f is None:
                 pub.stop(); stats["stalls"] += 1
+                hist = []        # 2026-12-19 review fix: a pause must not look like "stuck" afterwards
                 time.sleep(0.3)
                 continue
             tc = time.time()
@@ -416,6 +434,7 @@ def main():
             dbg_frame(f)
             if res_look is None:
                 pub.stop(); stats["blind"] += 1
+                hist = []        # 2026-12-19 review fix: same as camera stalls
                 ml.say("vision slow/failed (%.1fs) -> STOP and wait" % (time.time() - tc))
                 time.sleep(0.5)
                 continue
@@ -600,6 +619,9 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as e:
+        if DOCK_SENT:
+            ml.say("error: %s — dock run already sent, not sending stop" % e)
+            sys.exit(1)
         ml.say("error: %s — sending stop" % e)
         ml.mqtt('import paho.mqtt.publish as m\nfor _ in range(3): m.single("ebo/move/stop", "1", '
                 'hostname="127.0.0.1", port=1883, qos=1)')

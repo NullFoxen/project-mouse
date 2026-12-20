@@ -5,7 +5,24 @@
 set -euo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"
 B=~/mouse-bridge; S=~/mouse-stt; V=~/mouse-voice
-cp_to() { local dst="$R/$1"; shift; mkdir -p "$dst"; for f in "$@"; do [ -e "$f" ] && cp -p "$f" "$dst/"; done; }
+# 2026-12-19 review fix: a missing file used to abort the script (set -e) BEFORE the privacy
+# scrub below ran. Now it is reported and skipped, and the scrub/check always run (trap).
+cp_to() { local dst="$R/$1"; shift; mkdir -p "$dst"
+          for f in "$@"; do if [ -e "$f" ]; then cp -p "$f" "$dst/"; else echo "  (missing, skipped: ${f#"$HOME"/})"; fi; done; }
+
+scrub_and_check() {
+    # Public-repo hygiene: replace this machine's home path with a placeholder.
+    grep -rlIF "$HOME" "$R"/bridge "$R"/stt "$R"/voice 2>/dev/null | xargs -r sed -i "s#$HOME#/home/YOUR_USER#g"
+    # Refuse if anything sensitive-looking slipped in, or the home path survived.
+    if find "$R" -path "$R/.git" -prune -o -type f \( -name '*.wav' -o -name '*.onnx' -o -name '*.bak*' \
+         -o -name 'options.json' -o -name 'api_token' -o -name '*.apk' -o -name '*.jsonl' \) -print | grep -q .; then
+        echo "REFUSING: sensitive file type found in repo"; return 1; fi
+    if grep -rqIF "$HOME" "$R" --exclude-dir=.git; then echo "REFUSING: this machine's home path is still present"; return 1; fi
+    if grep -rnIoE '/home/[a-z_][a-z0-9_-]*' "$R"/bridge "$R"/stt "$R"/voice | grep -v '/home/YOUR_USER' | grep -q .; then
+        echo "REFUSING: a real home path is still present:"
+        grep -rnIoE '/home/[a-z_][a-z0-9_-]*' "$R"/bridge "$R"/stt "$R"/voice | grep -v '/home/YOUR_USER' | head -3; return 1; fi
+}
+trap 'if scrub_and_check; then echo "synced into $R (scrubbed + checked)"; else exit 1; fi' EXIT
 
 # Bridge-side tools (run on the host)
 cp_to bridge "$B"/mouse-roam "$B"/mouse-find "$B"/mouse-look "$B"/mouse-explore \
@@ -27,10 +44,3 @@ cp_to stt/hands_free_stage1 $(ls "$S"/hands_free_stage1/*.py "$S"/hands_free_sta
 cp_to voice "$V"/mouse-talk "$V"/mouse-speak
 
 
-# Public-repo hygiene: replace this machine's home path with a placeholder.
-grep -rlIF "$HOME" "$R"/bridge "$R"/stt "$R"/voice 2>/dev/null | xargs -r sed -i "s#$HOME#/home/YOUR_USER#g"
-# Refuse to finish if anything sensitive-looking slipped in.
-if find "$R" -path "$R/.git" -prune -o -type f \( -name '*.wav' -o -name '*.onnx' -o -name '*.bak*' \
-     -o -name 'options.json' -o -name 'api_token' -o -name '*.apk' -o -name '*.jsonl' \) -print | grep -q .; then
-    echo "REFUSING: sensitive file type found in repo"; exit 1; fi
-echo "synced into $R"
