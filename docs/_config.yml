@@ -1,0 +1,10 @@
+title: Project Mouse
+description: A local-AI companion robot built on an Enabot EBO Air 2.
+repository: NullFoxen/project-mouse
+plugins:
+  - jekyll-relative-links
+  - jekyll-optional-front-matter
+  - jekyll-titles-from-headings
+defaults:
+  - scope: { path: "" }
+    values: { layout: default }

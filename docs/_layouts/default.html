@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% if page.title %}{{ page.title }} · {% endif %}{{ site.title }}</title>
+<meta name="description" content="{{ site.description }}">
+<link rel="icon" href="{{ '/assets/mouse.svg' | relative_url }}">
+<link rel="stylesheet" href="{{ '/assets/style.css' | relative_url }}">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="{{ '/' | relative_url }}"><img src="{{ '/assets/mouse.svg' | relative_url }}" alt="">Project Mouse</a>
+  <nav>
+    <a href="{{ '/SETUP.html' | relative_url }}">Setup</a>
+    <a href="{{ '/USAGE.html' | relative_url }}">Usage</a>
+    <a href="{{ '/ARCHITECTURE.html' | relative_url }}">Architecture</a>
+    <a href="{{ '/ROADMAP.html' | relative_url }}">Roadmap</a>
+    <a href="https://github.com/{{ site.repository }}">GitHub</a>
+  </nav>
+</div></header>
+<main class="wrap"><article class="doc">
+{{ content }}
+</article></main>
+<footer><div class="wrap">Project Mouse · MIT License ·
+  <a href="https://github.com/{{ site.repository }}">Source on GitHub</a> ·
+  <a href="https://github.com/{{ site.repository }}/blob/main/CONTRIBUTING.md">Contributing</a> ·
+  <a href="https://github.com/{{ site.repository }}/blob/main/SECURITY.md">Security</a> ·
+  <a href="https://github.com/{{ site.repository }}/blob/main/CHANGELOG.md">Changelog</a></div></footer>
+</body>
+</html>

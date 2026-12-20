@@ -1,0 +1,113 @@
+---
+layout: null
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Project Mouse · a local-AI companion robot</title>
+<meta name="description" content="Mouse is a small robot that roams a room, describes what he sees, talks back, reads text and drives himself home to charge. All AI runs locally.">
+<link rel="icon" href="assets/mouse.svg">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="./"><img src="assets/mouse.svg" alt="">Project Mouse</a>
+  <nav>
+    <a href="#features">Features</a>
+    <a href="#how">How it works</a>
+    <a href="SETUP.html">Setup</a>
+    <a href="USAGE.html">Usage</a>
+    <a href="ROADMAP.html">Roadmap</a>
+    <a href="https://github.com/NullFoxen/project-mouse">GitHub</a>
+  </nav>
+</div></header>
+
+<div class="hero"><div class="wrap">
+  <div>
+    <h1>Meet Mouse, a small robot with a local brain.</h1>
+    <p class="lead">Mouse rolls around a room, tells you what he sees, talks back in his own voice,
+      reads text, and drives himself home to charge. Every bit of AI runs on one local PC.</p>
+    <a class="btn primary" href="https://github.com/NullFoxen/project-mouse">View on GitHub</a>
+    <a class="btn ghost" href="SETUP.html">Build your own</a>
+  </div>
+  <img src="assets/mouse.svg" alt="Illustration of Mouse, a round robot with blinking eyes">
+</div></div>
+
+<main class="wrap">
+<section>
+  <h2>Why Mouse?</h2>
+  <p class="sub">The goal is a <b>flipped-classroom assistant</b> for college courses: a friendly robot that moves
+    around the room, chats with students, reads a page held up to it, and reads the whiteboard.
+    Mouse is built on an off-the-shelf <b>Enabot EBO Air 2</b> with no firmware changes. The robot
+    supplies wheels, a camera, a microphone and a speaker. The rest is open source.</p>
+</section>
+
+<section id="features">
+  <h2>What he can do</h2>
+  <p class="sub">Status as of December 2026.</p>
+  <div class="grid">
+    <div class="card"><span class="tag ok">Working</span><h3>Roam and narrate</h3><p>Drives smoothly around a room, avoids obstacles, notices when he's stuck, and says what he sees every few seconds.</p></div>
+    <div class="card"><span class="tag ok">Working</span><h3>Find things</h3><p>"Go find the cello case." He searches, steers toward it and stops when he arrives.</p></div>
+    <div class="card"><span class="tag ok">Working</span><h3>Go home</h3><p>When he's done, he finds open floor and drives himself back to his charging dock.</p></div>
+    <div class="card"><span class="tag ok">Working</span><h3>Talk</h3><p>Say "Hey Mouse…" and he answers with his own personality and a northern-English voice.</p></div>
+    <div class="card"><span class="tag wip">Promising</span><h3>Read</h3><p>At the camera's full 2304×1296 resolution he can read book spines. Pages and handouts are next.</p></div>
+    <div class="card"><span class="tag next">Planned</span><h3>Classroom mode</h3><p>Whiteboard reading, student Q&amp;A and flipped-classroom help.</p></div>
+  </div>
+</section>
+
+<section id="how">
+  <h2>How it works</h2>
+  <p class="sub">Mouse's body is in the room; his brain is a PC running open models. The two talk
+    through the robot's own cloud relay, so they don't need to be on the same Wi-Fi.</p>
+  <div class="flow">
+    <div class="node"><b>EBO Air 2</b><span>camera · mic · speaker · wheels</span></div>
+    <div class="arrow">⇄</div>
+    <div class="node"><b>Bridge</b><span>Docker · RTSP video · MQTT commands</span></div>
+    <div class="arrow">⇄</div>
+    <div class="node"><b>Local AI</b><span>Qwen3-VL vision · Qwen3 personality<br>Whisper ears · Piper voice</span></div>
+  </div>
+  <div class="grid" style="margin-top:22px">
+    <div class="card"><h3>See</h3><p>About once a second, a vision model looks at the camera frame and decides: keep going, steer, stop, or comment.</p></div>
+    <div class="card"><h3>Listen</h3><p>Voice activity detection plus faster-whisper turns speech into text, on the CPU.</p></div>
+    <div class="card"><h3>Think</h3><p>A custom Ollama model gives Mouse his personality: short, friendly, speakable answers.</p></div>
+    <div class="card"><h3>Speak</h3><p>Piper text-to-speech makes the reply, which is played through the robot's speaker.</p></div>
+  </div>
+  <p><a href="ARCHITECTURE.html">Read the full architecture →</a></p>
+</section>
+
+<section>
+  <h2>Safe by design</h2>
+  <div class="grid">
+    <div class="card"><h3>Fails safe</h3><p>Every drive command is a short lease. If a script, the PC or the network dies, Mouse stops on his own.</p></div>
+    <div class="card"><h3>Local first</h3><p>No cloud AI. Recordings and credentials never leave the host, and nothing private is in the repo.</p></div>
+    <div class="card"><h3>Unmodified robot</h3><p>No firmware changes. Everything happens through the robot's normal app protocol.</p></div>
+  </div>
+</section>
+
+<section>
+  <h2>Try it</h2>
+  <p class="sub">Once the bridge and models are set up (<a href="SETUP.html">setup guide</a>):</p>
+<pre><code>./bridge/mouse-wake                                       # wake Mouse
+./voice/mouse-speak "Say hello to everyone"               # he answers out loud
+./bridge/mouse-roam --seconds 120 --narrate 20 --dock-at-end   # 2-minute tour, then home</code></pre>
+  <p><a href="USAGE.html">All commands and options →</a></p>
+</section>
+
+<section>
+  <h2>Credits</h2>
+  <p class="sub">Robot bridge based on <a href="https://github.com/Playcolors-co/ha-enabot">Playcolors-co/ha-enabot</a> (MIT).
+    Models via <a href="https://ollama.com">Ollama</a> (Qwen3, Qwen3-VL); speech by
+    <a href="https://github.com/SYSTRAN/faster-whisper">faster-whisper</a> and
+    <a href="https://github.com/rhasspy/piper">Piper</a>. Developed with help from Claude (Anthropic).
+    Not affiliated with or endorsed by Enabot.</p>
+</section>
+</main>
+
+<footer><div class="wrap">Project Mouse · MIT License ·
+  <a href="https://github.com/NullFoxen/project-mouse">Source on GitHub</a> ·
+  <a href="https://github.com/NullFoxen/project-mouse/blob/main/CONTRIBUTING.md">Contributing</a> ·
+  <a href="https://github.com/NullFoxen/project-mouse/blob/main/SECURITY.md">Security</a> ·
+  <a href="https://github.com/NullFoxen/project-mouse/blob/main/CHANGELOG.md">Changelog</a></div></footer>
+</body>
+</html>

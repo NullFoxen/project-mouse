@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role="img" aria-label="Mouse, a small round robot">
+  <ellipse cx="100" cy="182" rx="62" ry="9" fill="#000" opacity=".12"/>
+  <circle cx="100" cy="100" r="76" fill="#f4f1ea" stroke="#2b2b33" stroke-width="5"/>
+  <path d="M30 120 Q100 150 170 120" fill="none" stroke="#2b2b33" stroke-width="4" opacity=".35"/>
+  <rect x="48" y="58" width="104" height="58" rx="29" fill="#2b2b33"/>
+  <ellipse cx="78" cy="87" rx="11" ry="14" fill="#7fe0ff"><animate attributeName="ry" values="14;14;1.5;14;14" keyTimes="0;.9;.93;.96;1" dur="5s" repeatCount="indefinite"/></ellipse>
+  <ellipse cx="122" cy="87" rx="11" ry="14" fill="#7fe0ff"><animate attributeName="ry" values="14;14;1.5;14;14" keyTimes="0;.9;.93;.96;1" dur="5s" repeatCount="indefinite"/></ellipse>
+  <circle cx="100" cy="138" r="5" fill="#e8734a"/>
+  <rect x="22" y="132" width="20" height="40" rx="10" fill="#2b2b33"/>
+  <rect x="158" y="132" width="20" height="40" rx="10" fill="#2b2b33"/>
+</svg>
