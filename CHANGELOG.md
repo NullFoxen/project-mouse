@@ -10,6 +10,11 @@ Dates are when changes were verified on the real robot.
   - Vision answers of `"false"`/`"true"` as text are read correctly (`mouse-explore` could
     previously drive forward toward an obstacle).
   - `tools/sync.sh` always scrubs home paths and runs its privacy check, even if a file is missing.
+- Speech-side review fixes (offline-tested, not yet live-tested):
+  - In-container FFmpeg readers now have a hard time limit and are stopped when the STT scripts
+    finish, so listeners no longer pile up inside `ebo-engine`.
+  - `mouse-conversation-live.py` survives a failed turn (stops after 3 failures in a row);
+    `mouse-session.py` survives a failed reply.
 - Public GitHub repository and documentation.
 
 ## 2026-12-15

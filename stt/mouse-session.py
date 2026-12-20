@@ -25,6 +25,8 @@ while True:
     try:
         subprocess.run([
             "docker", "compose", "exec", "-T", "ebo-engine",
+            # # 2026-12-19 review fix: in-container hard limit so the reader never outlives the host timeout (20 s)
+            "timeout", "-s", "KILL", "15",
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-rtsp_transport", "tcp",
             "-i", "rtsp://127.0.0.1:8554/ebo",
@@ -49,9 +51,13 @@ while True:
     print(f"Mouse heard: {heard or '(nothing)'}", flush=True)
 
     if heard:
-        subprocess.run(
-            [str(home / "mouse-voice/mouse-speak"), heard],
-            check=True
-        )
+        # 2026-12-19 review fix: a failed reply (Ollama/Piper/MQTT) no longer ends the session
+        try:
+            subprocess.run(
+                [str(home / "mouse-voice/mouse-speak"), heard],
+                check=True
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            print(f"Mouse couldn't answer that one ({error}). Try again.")
     else:
         print("No speech detected. Mouse will remain quiet.")

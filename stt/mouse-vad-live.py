@@ -6,6 +6,7 @@ import select
 import os
 import time
 import wave
+import uuid
 
 home = Path.home()
 bridge = home / "mouse-bridge"
@@ -19,8 +20,25 @@ options = VadOptions(
     speech_pad_ms=150
 )
 
+
+# 2026-12-19 review fix: FFmpeg runs INSIDE ebo-engine; killing the host `docker compose exec` client does not stop it.
+# So the in-container reader gets a hard `timeout`, records its PID in a per-run file, and is
+# TERMinated through that file on exit (timeout forwards TERM to ffmpeg).
+REMOTE_PIDFILE = "/tmp/mouse-stt-%s.pid" % uuid.uuid4().hex
+REMOTE_WRAP = ["sh", "-c", 'echo $$ > "$0"; exec timeout -s KILL 28 "$@"', REMOTE_PIDFILE]
+
+
+def stop_remote_reader():
+    try:
+        subprocess.run(["docker", "exec", "ebo-engine", "sh", "-c",
+                        'p=$(cat "$0" 2>/dev/null) && grep -q timeout /proc/$p/cmdline 2>/dev/null '
+                        '&& kill -TERM "$p"; rm -f "$0"', REMOTE_PIDFILE],
+                       capture_output=True, timeout=10)
+    except Exception:
+        pass        # best effort: the in-container timeout ends it anyway
+
 command = [
-    "docker", "compose", "exec", "-T", "ebo-engine",
+    "docker", "compose", "exec", "-T", "ebo-engine", *REMOTE_WRAP,
     "ffmpeg", "-hide_banner", "-loglevel", "error",
     "-rtsp_transport", "tcp",
     "-i", "rtsp://127.0.0.1:8554/ebo",
@@ -90,6 +108,7 @@ except KeyboardInterrupt:
     print("\nListening cancelled.")
 
 finally:
+    stop_remote_reader()
     if process.poll() is None:
         process.terminate()
         try:

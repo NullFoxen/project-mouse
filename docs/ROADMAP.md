@@ -23,9 +23,9 @@
 ## Known issues
 
 From the 2026-12-19 code review, still open: bridge talk-after-rejoin is silent, reconnect storm
-after a failed token refresh, audio/video pipe race on encoder restart, in-container FFmpeg
-listeners outliving the STT scripts, `mouse-conversation-live.py` crashing on a single error,
-hands-free stage bugs, and the debug page missing a new run's first events.
+after a failed token refresh, audio/video pipe race on encoder restart, hands-free stage bugs
+(late speech treated as a stream error, retry backoff never resets, 2-s Docker timeout), and the
+debug page missing a new run's first events.
 
 | Issue | Workaround |
 |---|---|
